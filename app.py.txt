@@ -1,0 +1,148 @@
+import streamlit as st
+import pandas as pd
+import numpy as np
+import datetime
+import io
+
+# Configuración inicial de la plataforma web
+st.set_page_config(page_title="Control de Metas - Vida Cámara", layout="wide", page_icon="🎯")
+
+st.title("🎯 Portal de Coordinación: Control de Metas y Asegurados")
+st.markdown("Suba el archivo de exportación para calcular UFAS, avances de metas y la exigencia diaria restante.")
+
+# 1. Cargador del archivo Excel
+archivo_subido = st.file_uploader("Arrastre aquí el archivo Excel del mes (.xlsx)", type=["xlsx"])
+
+if archivo_subido is not None:
+    try:
+        # Cargar los datos bases
+        df = pd.read_excel(archivo_subido, sheet_name='Export')
+        df['UFAS'] = df['UF Prima Neta'] * 12
+        df['Fecha Venta'] = pd.to_datetime(df['Fecha Venta'])
+        
+        # --- CÁLCULO DE DÍAS HÁBILES RESTANTES ---
+        # Definimos hoy (basado en la fecha del sistema o última venta) y fin de mes
+        hoy = datetime.date.today()
+        # Si estamos procesando un mes cerrado o específico, ajustamos al mes de la venta
+        mes_actual = df['Fecha Venta'].max().month
+        anio_actual = df['Fecha Venta'].max().year
+        
+        # Crear rango de días hábiles restantes en el mes
+        primer_dia_mes = datetime.date(anio_actual, mes_actual, 1)
+        if hoy.month == mes_actual and hoy.year == anio_actual:
+            fecha_inicio_calculo = hoy
+        else:
+            fecha_inicio_calculo = primer_dia_mes
+            
+        # Último día del mes actual
+        if mes_actual == 12:
+            ultimo_dia_mes = datetime.date(anio_actual + 1, 1, 1) - datetime.timedelta(days=1)
+        else:
+            ultimo_dia_mes = datetime.date(anio_actual, mes_actual + 1, 1) - datetime.timedelta(days=1)
+            
+        # Calcular días hábiles restantes (Lunes a Viernes)
+        dias_habiles_totales = len(pd.bdate_range(start=primer_dia_mes, end=ultimo_dia_mes))
+        dias_habiles_restantes = len(pd.bdate_range(start=fecha_inicio_calculo, end=ultimo_dia_mes))
+        
+        # Asegurar un mínimo de 1 para evitar divisiones por cero al fin de mes
+        dias_habiles_restantes = max(1, dias_habiles_restantes)
+        
+        # --- RESUMEN EN PANTALLA ---
+        st.sidebar.header("⚙️ Parámetros del Mes")
+        st.sidebar.info(f"**Mes Detectado:** {mes_actual}/{anio_actual}\n\n"
+                        f"**Días Hábiles Totales:** {dias_habiles_totales}\n\n"
+                        f"**Días Hábiles Restantes:** {dias_habiles_restantes}")
+
+        # --- OBTENER EJECUTIVOS ÚNICOS PARA ASIGNAR METAS ---
+        ejecutivos_unicos = sorted(df['Vendedor'].dropna().unique())
+        
+        st.sidebar.subheader("🎯 Definir Metas de Asegurados")
+        metas_ejecutivos = {}
+        
+        # Por defecto asignamos una meta base (ej. 30 asegurados) que el coordinador puede cambiar en vivo
+        for ej in ejecutivos_unicos:
+            metas_ejecutivos[ej] = st.sidebar.number_input(f"Meta para {ej}", min_value=0, value=30, step=5)
+
+        # --- PROCESAMIENTO DE DATOS POR EJECUTIVO ---
+        ejecutivos_resumen = df.groupby('Vendedor').agg(
+            Pólizas=('Q Poliza', 'sum'),
+            Asegurados_Actuales=('Q Asegurado', 'sum'),
+            Total_UFAS=('UFAS', 'sum')
+        ).reset_index()
+        
+        # Integrar las metas ingresadas en la barra lateral
+        ejecutivos_resumen['Meta_Asegurados'] = ejecutivos_resumen['Vendedor'].map(metas_ejecutivos)
+        
+        # Calcular Porcentaje de Cumplimiento
+        ejecutivos_resumen['% Avance'] = (ejecutivos_resumen['Asegurados_Actuales'] / ejecutivos_resumen['Meta_Asegurados']) * 100
+        ejecutivos_resumen['% Avance'] = ejecutivos_resumen['% Avance'].replace([np.inf, -np.inf], 0).fillna(0)
+        
+        # Calcular Faltante y Meta Diaria Restante
+        ejecutivos_resumen['Faltante'] = ejecutivos_resumen['Meta_Asegurados'] - ejecutivos_resumen['Asegurados_Actuales']
+        # Si ya cumplió la meta, el faltante es 0
+        ejecutivos_resumen['Faltante_Limpio'] = ejecutivos_resumen['Faltante'].clip(lower=0)
+        ejecutivos_resumen['Meta_Diaria_Restante'] = ejecutivos_resumen['Faltante_Limpio'] / dias_habiles_restantes
+
+        # --- PESTAÑAS PRINCIPALES DEL TABLERO ---
+        tab1, tab2, tab3 = st.tabs(["📊 Ranking de Ejecutivos & Metas", "📍 Análisis por Zona", "📦 Análisis por Producto"])
+        
+        with tab1:
+            st.subheader("📋 Control de Cumplimiento de Ejecutivos")
+            st.markdown("Haga clic en los encabezados para ordenar por cumplimiento, UFAS o asegurados.")
+            
+            # Formatear la tabla visual para que sea elegante
+            tabla_visual = ejecutivos_resumen[['Vendedor', 'Pólizas', 'Asegurados_Actuales', 'Meta_Asegurados', '% Avance', 'Meta_Diaria_Restante', 'Total_UFAS']].copy()
+            
+            st.dataframe(
+                tabla_visual.style.format({
+                    'Total_UFAS': '{:.2f} UF',
+                    '% Avance': '{:.1f}%',
+                    'Meta_Diaria_Restante': '{:.2f} aseg/día'
+                }).background_gradient(subset=['% Avance'], cmap='RdYlGn', vmin=0, vmax=100)
+            )
+            
+            # Alertas rápidas de la coordinación
+            st.markdown("### 💡 Foco de Gestión Semanal")
+            for _, fila in ejecutivos_resumen.iterrows():
+                if fila['Meta_Diaria_Restante'] > 2:
+                    st.warning(f"⚠️ **{fila['Vendedor']}** requiere acelerar el ritmo: necesita **{fila['Meta_Diaria_Restante']:.1f}** asegurados diarios para llegar a la meta.")
+                elif fila['% Avance'] >= 100:
+                    st.success(f"🎉 **{fila['Vendedor']}** ha cumplido el 100% de su meta del mes.")
+
+        with tab2:
+            st.subheader("📍 Desempeño por Zona Presencial")
+            zona_df = df.groupby('Zona Presencial').agg(
+                Pólizas=('Q Poliza', 'sum'),
+                Asegurados=('Q Asegurado', 'sum'),
+                Total_UFAS=('UFAS', 'sum')
+            ).sort_values(by='Asegurados', ascending=False).reset_index()
+            st.dataframe(zona_df.style.format({'Total_UFAS': '{:.2f} UF'}))
+
+        with tab3:
+            st.subheader("📦 Distribución por Producto Comercial")
+            producto_df = df.groupby('Producto Comercial').agg(
+                Pólizas=('Q Poliza', 'sum'),
+                Asegurados=('Q Asegurado', 'sum'),
+                Total_UFAS=('UFAS', 'sum')
+            ).sort_values(by='Asegurados', ascending=False).reset_index()
+            st.dataframe(producto_df.style.format({'Total_UFAS': '{:.2f} UF'}))
+
+        # --- EXPORTAR LOS RESULTADOS CALCULADOS ---
+        st.markdown("---")
+        st.subheader("💾 Descargar Reporte de Gestión")
+        
+        output = io.BytesIO()
+        with pd.ExcelWriter(output, engine='xlsxwriter') as writer:
+            ejecutivos_resumen.to_excel(writer, sheet_name='Control Metas Ejecutivos', index=False)
+            zona_df.to_excel(writer, sheet_name='Por Zona', index=False)
+            producto_df.to_excel(writer, sheet_name='Por Producto', index=False)
+            
+        st.download_button(
+            label="📥 Descargar Excel con Análisis y Metas Diarias",
+            data=output.getvalue(),
+            file_name=f"Control_Coordinacion_Mes_{mes_actual}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+        
+    except Exception as e:
+        st.error(f"Error al estructurar el reporte. Verifique que las columnas coincidan. Detalle: {e}")
